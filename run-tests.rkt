@@ -25,6 +25,7 @@
         all-tests)))
 
 ;; The following tests the intermediate-language outputs of the passes.
+; (debug-level 1)
 (interp-tests "var" #f compiler-passes interp_Lvar "var_test" (tests-for "var"))
 
 ;; Uncomment the following when all the passes are complete to
