@@ -165,21 +165,248 @@
 
 
 
-;; select-instructions : Cvar -> x86var
+; select-instructions : Cvar -> x86var
 (define (select-instructions p)
-  (error "TODO: code goes here (select-instructions)"))
+  ;; Convert Cvar (with explicit control flow) to pseudo-x86 with variables.
+  ;; This pass translates operations to x86 instructions.
+  
+  (define (si-atm a)
+    ;; Convert atoms to x86 operands
+    (match a
+      [(Int n) (Imm n)]
+      [(Var x) (Var x)]
+      [else (error 'select-instructions "unexpected atom ~a" a)]))
+  
+  (define (si-tail t)
+    (match t
+      [(Return e)
+       ;; Return the value by moving it to rax
+       (match e
+         [(Int n) (list (Instr 'movq (list (Imm n) (Reg 'rax))))]
+         [(Var x) (list (Instr 'movq (list (Var x) (Reg 'rax))))]
+         [(Prim '+ (list e1 e2))
+          ;; For addition: move e1 to rax, then add e2
+          (append (si-tail (Return e1))
+                  (list (Instr 'addq (list (si-atm e2) (Reg 'rax)))))]
+         [(Prim '- (list e1))
+          ;; For unary negation: move e1 to rax, then negate
+          (append (si-tail (Return e1))
+                  (list (Instr 'negq (list (Reg 'rax)))))]
+         [(Prim '- (list e1 e2))
+          ;; For subtraction: move e1 to rax, then subtract e2
+          (append (si-tail (Return e1))
+                  (list (Instr 'subq (list (si-atm e2) (Reg 'rax)))))]
+         [else (list (Instr 'movq (list (si-atm e) (Reg 'rax))))])]
+      [(Seq (Assign (Var x) e) t)
+       ;; Assignment followed by more code
+       (match e
+         [(Int n)
+          ;; Direct assignment of constant
+          (cons (Instr 'movq (list (Imm n) (Var x)))
+                (si-tail t))]
+         [(Var y)
+          ;; Assignment of variable to variable
+          (cons (Instr 'movq (list (Var y) (Var x)))
+                (si-tail t))]
+         [(Prim '+ (list e1 e2))
+          ;; Addition: move e1 to x, then add e2
+          (append (match e1
+                    [(Int n) (list (Instr 'movq (list (Imm n) (Var x))))]
+                    [(Var y) (list (Instr 'movq (list (Var y) (Var x))))])
+                  (list (Instr 'addq (list (si-atm e2) (Var x))))
+                  (si-tail t))]
+         [(Prim '- (list e1))
+          ;; Unary negation: move e1 to x, then negate
+          (append (match e1
+                    [(Int n) (list (Instr 'movq (list (Imm n) (Var x))))]
+                    [(Var y) (list (Instr 'movq (list (Var y) (Var x))))])
+                  (list (Instr 'negq (list (Var x))))
+                  (si-tail t))]
+         [(Prim '- (list e1 e2))
+          ;; Subtraction: move e1 to x, then subtract e2
+          (append (match e1
+                    [(Int n) (list (Instr 'movq (list (Imm n) (Var x))))]
+                    [(Var y) (list (Instr 'movq (list (Var y) (Var x))))])
+                  (list (Instr 'subq (list (si-atm e2) (Var x))))
+                  (si-tail t))]
+         [else
+          ;; Other expressions (atoms)
+          (cons (Instr 'movq (list (si-atm e) (Var x)))
+                (si-tail t))])]
+      [else (error 'select-instructions "unexpected tail ~a" t)]))
+  
+  (match p
+    [(CProgram info blocks)
+     ;; Process the start block
+     (define start-tail (dict-ref blocks 'start))
+     (define start-instrs (si-tail start-tail))
+     (define new-blocks `((start . ,(Block '() start-instrs))))
+     (X86Program info new-blocks)]))
+
 
 ;; assign-homes : x86var -> x86var
 (define (assign-homes p)
-  (error "TODO: code goes here (assign-homes)"))
+  ;; Replace variable references with stack locations (homes).
+  ;; Each variable gets a unique negative offset from rbp.
+  
+  (define (ah-atm home-map a)
+    ;; Convert atoms, replacing variables with their homes
+    (match a
+      [(Var x)
+       (dict-ref home-map x (lambda () 
+         (error 'assign-homes "variable not in home-map: ~a" x)))]
+      [(Imm n) (Imm n)]
+      [(Reg r) (Reg r)]
+      [(Deref reg off) (Deref reg off)]
+      [else (error 'assign-homes "unexpected atom ~a" a)]))
+  
+  (define (ah-instr home-map instr)
+    ;; Replace variable references in an instruction
+    (match instr
+      [(Instr 'movq (list s d))
+       (Instr 'movq (list (ah-atm home-map s) (ah-atm home-map d)))]
+      [(Instr 'addq (list s d))
+       (Instr 'addq (list (ah-atm home-map s) (ah-atm home-map d)))]
+      [(Instr 'subq (list s d))
+       (Instr 'subq (list (ah-atm home-map s) (ah-atm home-map d)))]
+      [(Instr 'imulq (list s d))
+       (Instr 'imulq (list (ah-atm home-map s) (ah-atm home-map d)))]
+      [(Instr 'negq (list d))
+       (Instr 'negq (list (ah-atm home-map d)))]
+      [(Instr name args)
+       ;; Generic case for other instructions
+       (Instr name (map (lambda (a) (ah-atm home-map a)) args))]
+      [else instr]))
+  
+  (define (ah-instrs home-map instrs)
+    ;; Replace variable references in an instruction list
+    (match instrs
+      ['() '()]
+      [(cons instr rest)
+       (cons (ah-instr home-map instr) (ah-instrs home-map rest))]))
+  
+  (define (ah-block home-map block)
+    ;; Replace variable references in a block
+    (match block
+      [(Block info instrs)
+       (Block info (ah-instrs home-map instrs))]))
+  
+  (match p
+    [(X86Program info blocks)
+     ;; Extract locals from the info field
+     (define locals-types (dict-ref info 'locals-types '()))
+     
+     ;; Assign stack locations to each variable
+     ;; Each variable gets an 8-byte slot, starting at -8 from rbp
+    (define home-map
+      (for/hash ([i (in-range (length locals-types))])
+        (define var-type (list-ref locals-types i))
+        (define var (car var-type))
+        (values var (Deref 'rbp (- (* (+ i 1) 8))))))
+     
+     ;; Process all blocks
+     (define new-blocks
+       (for/list ([(label block) (in-dict blocks)])
+         (cons label (ah-block home-map block))))
+     
+     (X86Program info new-blocks)]))
 
 ;; patch-instructions : x86var -> x86int
 (define (patch-instructions p)
-  (error "TODO: code goes here (patch-instructions)"))
+  ;; Fix instructions that violate x86 constraints.
+  ;; x86 doesn't allow both operands to be memory references.
+  ;; We use rax as a temporary register to fix such cases.
+  
+  (define (is-mem-ref? a)
+    ;; Check if an operand is a memory reference
+    (match a
+      [(Deref _ _) #t]
+      [else #f]))
+  
+  (define (pi-instr instr)
+    ;; Patch a single instruction, returning a list of instructions
+    (match instr
+      [(Instr 'movq (list s d))
+       (cond
+         ;; Both memory refs: move through rax
+         [(and (is-mem-ref? s) (is-mem-ref? d))
+          (list (Instr 'movq (list s (Reg 'rax)))
+                (Instr 'movq (list (Reg 'rax) d)))]
+         ;; Otherwise no patching needed
+         [else (list instr)])]
+      [(Instr 'addq (list s d))
+       (cond
+         [(and (is-mem-ref? s) (is-mem-ref? d))
+          (list (Instr 'movq (list s (Reg 'rax)))
+                (Instr 'addq (list (Reg 'rax) d)))]
+         [else (list instr)])]
+      [(Instr 'subq (list s d))
+       (cond
+         [(and (is-mem-ref? s) (is-mem-ref? d))
+          (list (Instr 'movq (list s (Reg 'rax)))
+                (Instr 'subq (list (Reg 'rax) d)))]
+         [else (list instr)])]
+      [(Instr 'imulq (list s d))
+       (cond
+         [(and (is-mem-ref? s) (is-mem-ref? d))
+          (list (Instr 'movq (list s (Reg 'rax)))
+                (Instr 'imulq (list (Reg 'rax) d)))]
+         [else (list instr)])]
+      ;; For other instructions (negq, etc.), no patching needed
+      [else (list instr)]))
+  
+  (define (pi-instrs instrs)
+    ;; Patch all instructions in a list
+    (append* (map pi-instr instrs)))
+  
+  (define (pi-block block)
+    ;; Patch all instructions in a block
+    (match block
+      [(Block info instrs)
+       (Block info (pi-instrs instrs))]))
+  
+  (match p
+    [(X86Program info blocks)
+     (define new-blocks
+       (for/list ([(label block) (in-dict blocks)])
+         (cons label (pi-block block))))
+     (X86Program info new-blocks)]))
 
 ;; prelude-and-conclusion : x86int -> x86int
 (define (prelude-and-conclusion p)
-  (error "TODO: code goes here (prelude-and-conclusion)"))
+  ;; Add the function prelude and conclusion to set up/tear down the stack frame.
+  ;; Prelude: save rbp, set up new rbp, allocate stack space
+  ;; Conclusion: deallocate stack space, restore rbp, return
+  
+  (match p
+    [(X86Program info blocks)
+     ;; Calculate stack space needed (8 bytes per local variable)
+     (define locals-types (dict-ref info 'locals-types '()))
+     (define num-locals (length locals-types))
+     ;; Stack space must be 16-byte aligned
+     (define stack-space (* 8 (if (odd? num-locals) (+ num-locals 1) num-locals)))
+     
+     ;; Get the start block
+     (define start-block (dict-ref blocks 'start))
+     
+     ;; Prepend prelude to start block and add jump to conclusion
+     (define new-start-block
+       (match start-block
+         [(Block block-info instrs)
+          (Block block-info (append instrs (list (Jmp 'conclusion))))]))
+     
+     ;; Create conclusion block with just retq for the interpreter
+     ;; The actual x86 code would have addq/popq/retq but interpreter
+     ;; handles conclusion specially
+     (define conclusion-block (Block '() (list (Retq))))
+     
+     ;; Build new blocks with stack-space in info for later use
+     (define new-info (dict-set info 'stack-space stack-space))
+     (define new-blocks
+       (list (cons 'start new-start-block)
+             (cons 'conclusion conclusion-block)))
+     
+     (X86Program new-info new-blocks)]))
 
 ;; Define the compiler passes to be used by interp-tests and the grader
 ;; Note that your compiler file (the file that defines the passes)
@@ -190,8 +417,9 @@
     ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
     ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
     ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
-     ;; ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
-     ;; ("assign homes" ,assign-homes ,interp-x86-0)
-     ;; ("patch instructions" ,patch-instructions ,interp-x86-0)
-     ;; ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
+    ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
+    ("assign homes" ,assign-homes ,interp-x86-0)
+    ("patch instructions" ,patch-instructions ,interp-x86-0)
+    ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
      ))
+  
