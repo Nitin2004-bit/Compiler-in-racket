@@ -1,6 +1,7 @@
 #lang racket
 (require racket/set racket/stream)
 (require racket/fixnum)
+(require graph)
 (require "interp-Lint.rkt")
 (require "interp-Lvar.rkt")
 (require "interp-Cvar.rkt")
@@ -244,6 +245,323 @@
      (X86Program info new-blocks)]))
 
 
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; uncover-live : x86var -> x86var
+;; Computes live-after sets for each instruction and stores them in Block info.
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Extract locations (Var or Reg) from an argument
+(define (locations-in-arg arg)
+  (match arg
+    [(Var x) (set (Var x))]
+    [(Reg r) (set (Reg r))]
+    [(Imm _) (set)]
+    [(Deref reg _) (set (Reg reg))]
+    [else (set)]))
+
+;; Compute the set of locations read (R function) by an instruction
+(define (read-locations instr)
+  (match instr
+    [(Instr 'movq (list s _))
+     (locations-in-arg s)]
+    [(Instr 'addq (list s d))
+     (set-union (locations-in-arg s) (locations-in-arg d))]
+    [(Instr 'subq (list s d))
+     (set-union (locations-in-arg s) (locations-in-arg d))]
+    [(Instr 'negq (list d))
+     (locations-in-arg d)]
+    [(Instr 'imulq (list s d))
+     (set-union (locations-in-arg s) (locations-in-arg d))]
+    [(Instr 'cmpq (list s1 s2))
+     (set-union (locations-in-arg s1) (locations-in-arg s2))]
+    [(Instr 'xorq (list s d))
+     (set-union (locations-in-arg s) (locations-in-arg d))]
+    [(Instr 'set (list _ d))
+     (set)]  ; set only writes
+    [(Instr 'movzbq (list s d))
+     (locations-in-arg s)]
+    [(Instr _ args)
+     ;; Default: read all arguments
+     (apply set-union (set) (map locations-in-arg args))]
+    [(Callq target arity)
+     ;; Read the first 'arity' argument registers
+     (for/set ([i (in-range (min arity (vector-length arg-registers)))])
+       (Reg (vector-ref arg-registers i)))]
+    [(Jmp _) (set)]
+    [(JmpIf _ _) (set)]
+    [(Retq) (set (Reg 'rax))]  ; retq implicitly reads rax
+    [else (set)]))
+
+;; Compute the set of locations written (W function) by an instruction
+(define (write-locations instr)
+  (match instr
+    [(Instr 'movq (list _ d))
+     (locations-in-arg d)]
+    [(Instr 'addq (list _ d))
+     (locations-in-arg d)]
+    [(Instr 'subq (list _ d))
+     (locations-in-arg d)]
+    [(Instr 'negq (list d))
+     (locations-in-arg d)]
+    [(Instr 'imulq (list _ d))
+     (locations-in-arg d)]
+    [(Instr 'cmpq _)
+     (set)]  ; cmpq only modifies flags, not locations
+    [(Instr 'xorq (list _ d))
+     (locations-in-arg d)]
+    [(Instr 'set (list _ d))
+     (locations-in-arg d)]
+    [(Instr 'movzbq (list _ d))
+     (locations-in-arg d)]
+    [(Instr _ (list _ ... d))
+     ;; Default: write to last argument (destination)
+     (locations-in-arg d)]
+    [(Callq _ _)
+     ;; callq writes to all caller-saved registers
+     (for/set ([r caller-save])
+       (Reg r))]
+    [(Jmp _) (set)]
+    [(JmpIf _ _) (set)]
+    [(Retq) (set)]
+    [else (set)]))
+
+;; Compute live-after sets for a list of instructions
+;; Returns a list of live-after sets (one per instruction)
+;; The list is in the same order as the instructions
+(define (uncover-live-instrs instrs initial-live-after)
+  ;; Process instructions in reverse order
+  (define (helper instrs-rev live-after acc)
+    (match instrs-rev
+      ['() acc]
+      [(cons instr rest)
+       ;; Current instruction's live-after is the previous live-after
+       (define curr-live-after live-after)
+       ;; Compute live-before: (live-after - W) ∪ R
+       (define live-before
+         (set-union (set-subtract live-after (write-locations instr))
+                    (read-locations instr)))
+       ;; Recurse with the rest of instructions
+       (helper rest live-before (cons curr-live-after acc))]))
+  (helper (reverse instrs) initial-live-after '()))
+
+;; Process a block to compute live-after sets
+(define (uncover-live-block block)
+  (match block
+    [(Block info instrs)
+     ;; For now, assume initial live-after is empty for the end of block
+     ;; (This works for blocks that end with retq)
+     (define live-after-sets (uncover-live-instrs instrs (set)))
+     ;; Store live-after sets in the block's info
+     (define new-info (dict-set info 'lives live-after-sets))
+     (Block new-info instrs)]))
+
+;; uncover_live : x86var -> x86var
+(define (uncover_live p)
+  (match p
+    [(X86Program info blocks)
+     ;; Process each block
+     (define new-blocks
+       (for/list ([(label block) (in-dict blocks)])
+         (cons label (uncover-live-block block))))
+     (X86Program info new-blocks)]))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; build-interference : x86var -> x86var
+;; Builds interference graph and stores it in program info under 'conflicts.
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Add interference edges for an instruction given its live-after set
+(define (add-interference-edges! graph instr live-after)
+  (match instr
+    ;; Special case: movq s, d - don't add edge between d and s
+    [(Instr 'movq (list s d))
+     (define d-locs (locations-in-arg d))
+     (define s-locs (locations-in-arg s))
+     (for ([d-loc d-locs])
+       (for ([v live-after])
+         (when (and (not (equal? v d-loc))
+                    (not (set-member? s-locs v)))
+           (add-edge! graph d-loc v))))]
+    ;; General case: add edge between each written location and each live variable
+    [else
+     (define written (write-locations instr))
+     (for ([d written])
+       (for ([v live-after])
+         (when (not (equal? v d))
+           (add-edge! graph d v))))]))
+
+;; Build interference graph for a block
+(define (build-interference-block graph block)
+  (match block
+    [(Block info instrs)
+     (define live-after-sets (dict-ref info 'lives '()))
+     ;; Process each instruction with its corresponding live-after set
+     (for ([instr instrs]
+           [live-after live-after-sets])
+       (add-interference-edges! graph instr live-after))]))
+
+;; build_interference : x86var -> x86var
+(define (build_interference p)
+  (match p
+    [(X86Program info blocks)
+     ;; Create an undirected graph
+     (define graph (undirected-graph '()))
+     
+     ;; Add all variables as vertices first
+     (define locals-types (dict-ref info 'locals-types '()))
+     (for ([var-type locals-types])
+       (add-vertex! graph (Var (car var-type))))
+     
+     ;; Process each block to add interference edges
+     (for ([(label block) (in-dict blocks)])
+       (build-interference-block graph block))
+     
+     ;; Store the graph in the program info
+     (define new-info (dict-set info 'conflicts graph))
+     (X86Program new-info blocks)]))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; allocate-registers : x86var -> x86var
+;; Performs graph coloring register allocation.
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Get the saturation of a variable (set of colors used by neighbors)
+(define (saturation graph coloring var)
+  (define neighbors (get-neighbors graph var))
+  (for/set ([n neighbors]
+            #:when (hash-has-key? coloring n))
+    (hash-ref coloring n)))
+
+;; Find the lowest available color not in the saturation set
+(define (lowest-available-color sat)
+  (let loop ([c 0])
+    (if (set-member? sat c)
+        (loop (+ c 1))
+        c)))
+
+;; Select the next variable to color (highest saturation, then highest degree)
+(define (select-next-var graph coloring uncolored)
+  (define (compare v1 v2)
+    (define sat1 (set-count (saturation graph coloring v1)))
+    (define sat2 (set-count (saturation graph coloring v2)))
+    (cond [(> sat1 sat2) v1]
+          [(< sat1 sat2) v2]
+          [else
+           ;; Tie-break by degree
+           (define deg1 (length (get-neighbors graph v1)))
+           (define deg2 (length (get-neighbors graph v2)))
+           (if (>= deg1 deg2) v1 v2)]))
+  (for/fold ([best (set-first uncolored)])
+            ([v (in-set uncolored)])
+    (compare best v)))
+
+;; Perform graph coloring
+(define (color-graph graph vars)
+  ;; Start with registers pre-colored (negative or their index)
+  (define initial-coloring
+    (for/hash ([v (get-vertices graph)]
+               #:when (Reg? v))
+      (values v (register->color (Reg-name v)))))
+  
+  ;; Color only variables (Var nodes)
+  (define uncolored (list->set (filter Var? (get-vertices graph))))
+  
+  (let loop ([coloring initial-coloring]
+             [remaining uncolored])
+    (if (set-empty? remaining)
+        coloring
+        (let* ([var (select-next-var graph coloring remaining)]
+               [sat (saturation graph coloring var)]
+               [color (lowest-available-color sat)])
+          (loop (hash-set coloring var color)
+                (set-remove remaining var))))))
+
+;; Convert a color to a home (register or stack location)
+(define (color->home color num-used-callee)
+  (define num-regs (num-registers-for-alloc))
+  (if (< color num-regs)
+      (Reg (color->register color))
+      ;; Spill to stack
+      (Deref 'rbp (- (* (+ (- color num-regs) 1) 8)))))
+
+;; Apply homes to an argument
+(define (apply-homes home-map a)
+  (match a
+    [(Var x)
+     (hash-ref home-map (Var x) (lambda ()
+       (error 'allocate_registers "variable not in home-map: ~a" x)))]
+    [(Imm n) (Imm n)]
+    [(Reg r) (Reg r)]
+    [(Deref reg off) (Deref reg off)]
+    [else a]))
+
+;; Apply homes to an instruction
+(define (apply-homes-instr home-map instr)
+  (match instr
+    [(Instr name args)
+     (Instr name (map (lambda (a) (apply-homes home-map a)) args))]
+    [else instr]))
+
+;; Apply homes to a block
+(define (apply-homes-block home-map block)
+  (match block
+    [(Block info instrs)
+     (Block info (map (lambda (i) (apply-homes-instr home-map i)) instrs))]))
+
+;; allocate_registers : x86var -> x86var
+(define (allocate_registers p)
+  (match p
+    [(X86Program info blocks)
+     ;; Get the interference graph
+     (define graph (dict-ref info 'conflicts))
+     (define locals-types (dict-ref info 'locals-types '()))
+     (define vars (map (lambda (vt) (Var (car vt))) locals-types))
+     
+     ;; Perform graph coloring
+     (define coloring (color-graph graph vars))
+     
+     ;; Find maximum color used to determine stack space
+     (define max-color
+       (for/fold ([m -1])
+                 ([(v c) (in-hash coloring)]
+                  #:when (Var? v))
+         (max m c)))
+     
+     ;; Calculate number of spilled variables
+     (define num-regs (num-registers-for-alloc))
+     (define num-spilled (max 0 (- (+ max-color 1) num-regs)))
+     
+     ;; Build home-map from coloring
+     (define home-map
+       (for/hash ([(v c) (in-hash coloring)]
+                  #:when (Var? v))
+         (values v (color->home c num-spilled))))
+     
+     ;; Count used callee-saved registers for later
+     (define used-callee
+       (for/fold ([acc (set)])
+                 ([(v c) (in-hash coloring)]
+                  #:when (and (Var? v) (< c num-regs)))
+         (define reg (color->register c))
+         (if (set-member? callee-save reg)
+             (set-add acc reg)
+             acc)))
+     
+     ;; Apply homes to all blocks
+     (define new-blocks
+       (for/list ([(label block) (in-dict blocks)])
+         (cons label (apply-homes-block home-map block))))
+     
+     ;; Update info with used callee-save registers and stack space info
+     (define new-info 
+       (dict-set* info 
+                  'used-callee used-callee
+                  'num-spilled num-spilled))
+     
+     (X86Program new-info new-blocks)]))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; assign-homes : x86var -> x86var
 (define (assign-homes p)
   ;; Replace variable references with stack locations (homes).
@@ -328,6 +646,8 @@
     (match instr
       [(Instr 'movq (list s d))
        (cond
+         ;; Trivial move: delete it
+         [(equal? s d) '()]
          ;; Both memory refs: move through rax
          [(and (is-mem-ref? s) (is-mem-ref? d))
           (list (Instr 'movq (list s (Reg 'rax)))
@@ -375,35 +695,41 @@
 ;; prelude-and-conclusion : x86int -> x86int
 (define (prelude-and-conclusion p)
   ;; Add the function prelude and conclusion to set up/tear down the stack frame.
-  ;; Prelude: save rbp, set up new rbp, allocate stack space
-  ;; Conclusion: deallocate stack space, restore rbp, return
+  ;; The interpreter handles stack allocation specially, so we just add the
+  ;; control flow structure (jump to conclusion, retq).
+  ;; We include both 'start' (for interpreter) and 'main' (for x86 output).
   
   (match p
     [(X86Program info blocks)
-     ;; Calculate stack space needed (8 bytes per local variable)
-     (define locals-types (dict-ref info 'locals-types '()))
-     (define num-locals (length locals-types))
+     ;; Calculate stack space needed (8 bytes per spilled variable)
+     ;; If using register allocation, use num-spilled; otherwise use locals-types
+     (define num-spilled (dict-ref info 'num-spilled #f))
+     (define num-locals 
+       (if num-spilled 
+           num-spilled
+           (length (dict-ref info 'locals-types '()))))
+     
      ;; Stack space must be 16-byte aligned
      (define stack-space (* 8 (if (odd? num-locals) (+ num-locals 1) num-locals)))
      
      ;; Get the start block
      (define start-block (dict-ref blocks 'start))
      
-     ;; Prepend prelude to start block and add jump to conclusion
-     (define new-start-block
+     ;; Add jump to conclusion at end of main block
+     (define main-block
        (match start-block
          [(Block block-info instrs)
           (Block block-info (append instrs (list (Jmp 'conclusion))))]))
      
-     ;; Create conclusion block with just retq for the interpreter
-     ;; The actual x86 code would have addq/popq/retq but interpreter
-     ;; handles conclusion specially
+     ;; Create conclusion block with retq
      (define conclusion-block (Block '() (list (Retq))))
      
      ;; Build new blocks with stack-space in info for later use
+     ;; Include both 'start' and 'main' - 'start' for interpreter, 'main' for x86 output
      (define new-info (dict-set info 'stack-space stack-space))
      (define new-blocks
-       (list (cons 'start new-start-block)
+       (list (cons 'start main-block)   ; interpreter entry point
+             (cons 'main main-block)     ; x86 entry point
              (cons 'conclusion conclusion-block)))
      
      (X86Program new-info new-blocks)]))
@@ -418,7 +744,9 @@
     ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
     ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
     ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
-    ("assign homes" ,assign-homes ,interp-x86-0)
+    ("uncover live" ,uncover_live ,interp-pseudo-x86-0)
+    ("build interference" ,build_interference ,interp-pseudo-x86-0)
+    ("allocate registers" ,allocate_registers ,interp-x86-0)
     ("patch instructions" ,patch-instructions ,interp-x86-0)
     ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
      ))

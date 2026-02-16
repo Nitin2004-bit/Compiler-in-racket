@@ -27,7 +27,10 @@
 ;; The following tests the intermediate-language outputs of the passes.
 ; (debug-level 1)
 (interp-tests "var" #f compiler-passes interp_Lvar "var_test" (tests-for "var"))
+(interp-tests "regalloc" #f compiler-passes interp_Lvar "regalloc_test" (tests-for "regalloc"))
 
 ;; Uncomment the following when all the passes are complete to
 ;; test the final x86 code.
+;; Note: var tests need .res files with expected output for compiler-tests to work
 ;;(compiler-tests "var" #f compiler-passes "var_test" (tests-for "var"))
+(compiler-tests "regalloc" #f compiler-passes "regalloc_test" (tests-for "regalloc"))
