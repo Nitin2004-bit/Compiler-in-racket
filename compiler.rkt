@@ -55,6 +55,31 @@
     [(Program info e) (Program info (pe-exp e))]))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; shrink : LIf -> LIf
+;; Removes 'and' and 'or' by translating them to 'if' expressions.
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (shrink-exp e)
+  (match e
+    [(Var x) (Var x)]
+    [(Int n) (Int n)]
+    [(Bool b) (Bool b)]
+    [(Let x rhs body)
+     (Let x (shrink-exp rhs) (shrink-exp body))]
+    [(If cnd thn els)
+     (If (shrink-exp cnd) (shrink-exp thn) (shrink-exp els))]
+    [(Prim 'and (list e1 e2))
+     (If (shrink-exp e1) (shrink-exp e2) (Bool #f))]
+    [(Prim 'or (list e1 e2))
+     (If (shrink-exp e1) (Bool #t) (shrink-exp e2))]
+    [(Prim op es)
+     (Prim op (for/list ([e es]) (shrink-exp e)))]))
+
+(define (shrink p)
+  (match p
+    [(Program info e) (Program info (shrink-exp e))]))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; HW1 Passes
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -64,6 +89,11 @@
       [(Var x)
        (Var (dict-ref env x (lambda () (error 'uniquify-exp "unbound variable ~a" x))))]
       [(Int n) (Int n)]
+      [(Bool b) (Bool b)]
+      [(If cnd thn els)
+       (If ((uniquify-exp env) cnd)
+           ((uniquify-exp env) thn)
+           ((uniquify-exp env) els))]
       [(Let x e body)
        (let* ([x^ (gensym x)]
               [rhs ((uniquify-exp env) e)]
@@ -113,54 +143,75 @@
   (match p
     [(Program info e) (Program info (rco-exp e))]))
 
-;; explicate-control : Lvar^mon -> Cvar
+;; explicate-control : LIf -> Cif
 (define (explicate-control p)
-  ;; Convert Lvar expressions to Cvar with explicit control flow.
-  ;; The input has been through remove-complex-opera*, so it's in A-normal form.
-  ;; We convert Let bindings into assignments within a sequence.
-  
-  (define (ec-exp e)
+  ;; Convert expressions into explicit control-flow tails and labeled blocks.
+  (define blocks (make-hash))
+
+  (define (mk-block tail)
+    (match tail
+      [(Goto l) (Goto l)]
+      [else
+       (define l (gensym 'block))
+       (hash-set! blocks l tail)
+       (Goto l)]))
+
+  (define (explicate-tail e)
     (match e
       [(Int n) (Return (Int n))]
+      [(Bool b) (Return (Bool b))]
       [(Var x) (Return (Var x))]
       [(Prim op es) (Return (Prim op es))]
       [(Let x rhs body)
-       ;; Convert the rhs to a tail (might be a Seq)
-       (define rhs-tail (ec-exp rhs))
-       ;; Get the final value from rhs-tail to assign to x
-       (define rhs-val (get-return-val rhs-tail))
-       ;; Create assignment for x
-       (define assign (Assign (Var x) rhs-val))
-       ;; Get tail for body
-       (define body-tail (ec-exp body))
-       ;; Combine rhs-tail, assignment, and body-tail into one sequence
-       ;; The rhs-tail might be (Seq s1 (Seq s2 (Return v)))
-       ;; We need to flatten this into a single sequence
-       (combine-tails rhs-tail assign body-tail)]))
-  
-  ;; Extract the return value from a tail
-  (define (get-return-val tail)
-    (match tail
-      [(Return e) e]
-      [(Seq _ t) (get-return-val t)]
-      [else (error 'ec-exp "unexpected tail ~a" tail)]))
-  
-  ;; Combine rhs-tail (which is the result of ec-exp on rhs),
-  ;; an assignment, and body-tail into one sequence
-  (define (combine-tails rhs-tail assign body-tail)
-    (match rhs-tail
-      [(Return _) 
-       ;; Simple case: rhs-tail is just (Return v)
-       (Seq assign body-tail)]
-      [(Seq s t)
-       ;; rhs-tail is (Seq s t), so we prepend that and then add assign
-       (Seq s (combine-tails t assign body-tail))]))
+       (explicate-assign rhs x (explicate-tail body))]
+      [(If cnd thn els)
+       (explicate-pred cnd (explicate-tail thn) (explicate-tail els))]))
+
+  (define (explicate-assign rhs x cont)
+    (match rhs
+      [(Int n) (Seq (Assign (Var x) (Int n)) cont)]
+      [(Bool b) (Seq (Assign (Var x) (Bool b)) cont)]
+      [(Var y) (Seq (Assign (Var x) (Var y)) cont)]
+      [(Prim op es) (Seq (Assign (Var x) (Prim op es)) cont)]
+      [(Let y rhs^ body)
+       (explicate-assign rhs^ y (explicate-assign body x cont))]
+      [(If cnd thn els)
+       (explicate-pred cnd
+                      (explicate-assign thn x cont)
+                      (explicate-assign els x cont))]))
+
+  (define (explicate-pred cnd thn-tail els-tail)
+    (match cnd
+      [(Bool #t) thn-tail]
+      [(Bool #f) els-tail]
+      [(Var x)
+       (IfStmt (Prim 'eq? (list (Var x) (Bool #t)))
+               (mk-block thn-tail)
+               (mk-block els-tail))]
+      [(Prim 'not (list e1))
+       (explicate-pred e1 els-tail thn-tail)]
+      [(Prim op es)
+       #:when (memq op '(eq? < <= > >=))
+       (IfStmt (Prim op es)
+               (mk-block thn-tail)
+               (mk-block els-tail))]
+      [(If cnd^ thn^ els^)
+       (explicate-pred cnd^
+                      (explicate-pred thn^ thn-tail els-tail)
+                      (explicate-pred els^ thn-tail els-tail))]
+      [(Let x rhs body)
+       (explicate-assign rhs x (explicate-pred body thn-tail els-tail))]
+      [else
+       (IfStmt (Prim 'eq? (list cnd (Bool #t)))
+               (mk-block thn-tail)
+               (mk-block els-tail))]))
 
   
   (match p
     [(Program info e)
-     (define tail (ec-exp e))
-     (CProgram info `((start . ,tail)))]))
+     (define start-tail (explicate-tail e))
+     (hash-set! blocks 'start start-tail)
+     (CProgram info (hash->list blocks))]))
 
 
 

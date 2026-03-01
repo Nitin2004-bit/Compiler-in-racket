@@ -3,8 +3,12 @@
 
 (require "utilities.rkt")
 (require "interp-Lvar.rkt")
+(require "interp-Lif.rkt")
 (require "interp-Cvar.rkt")
+(require "interp-Cif.rkt")
 (require "interp.rkt")
+(require "type-check-Lif.rkt")
+(require "type-check-Cif.rkt")
 (require "compiler.rkt")
 ;(debug-level 1)
 ;(AST-output-syntax 'concrete-syntax)
@@ -26,6 +30,19 @@
 
 ;; The following tests the intermediate-language outputs of the passes.
 ; (debug-level 1)
+
+;; Test Lif passes (shrink then uniquify)
+(define lif-passes
+  `(("shrink" ,shrink ,interp-Lif ,type-check-Lif)
+    ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)))
+(interp-tests "shrink" #f lif-passes interp-Lif "shrink_test" (tests-for "shrink"))
+
+(define cif-passes
+  `(("shrink" ,shrink ,interp-Lif ,type-check-Lif)
+    ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)
+    ("explicate_control" ,explicate-control ,interp-Cif ,type-check-Cif)))
+(interp-tests "explicate" #f cif-passes interp-Lif "explicate_test" (tests-for "explicate"))
+
 (interp-tests "var" #f compiler-passes interp_Lvar "var_test" (tests-for "var"))
 (interp-tests "regalloc" #f compiler-passes interp_Lvar "regalloc_test" (tests-for "regalloc"))
 
