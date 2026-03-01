@@ -40,7 +40,8 @@
 (define cif-passes
   `(("shrink" ,shrink ,interp-Lif ,type-check-Lif)
     ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)
-    ("explicate_control" ,explicate-control ,interp-Cif ,type-check-Cif)))
+    ("explicate_control" ,explicate-control ,interp-Cif ,type-check-Cif)
+    ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)))
 (interp-tests "explicate" #f cif-passes interp-Lif "explicate_test" (tests-for "explicate"))
 
 (interp-tests "var" #f compiler-passes interp_Lvar "var_test" (tests-for "var"))

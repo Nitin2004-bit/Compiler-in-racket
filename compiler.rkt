@@ -217,82 +217,77 @@
 
 
 
-; select-instructions : Cvar -> x86var
+; select-instructions : Cif -> x86var
 (define (select-instructions p)
-  ;; Convert Cvar (with explicit control flow) to pseudo-x86 with variables.
+  ;; Convert Cif (with explicit control flow) to pseudo-x86 with variables.
   ;; This pass translates operations to x86 instructions.
   
   (define (si-atm a)
     ;; Convert atoms to x86 operands
     (match a
       [(Int n) (Imm n)]
+      [(Bool #t) (Imm 1)]
+      [(Bool #f) (Imm 0)]
       [(Var x) (Var x)]
       [else (error 'select-instructions "unexpected atom ~a" a)]))
+
+  (define (cmp-op->cc op)
+    (match op
+      ['eq? 'e]
+      ['< 'l]
+      ['<= 'le]
+      ['> 'g]
+      ['>= 'ge]
+      [else (error 'select-instructions "unexpected comparison op ~a" op)]))
+
+  (define (si-assign d e)
+    (match e
+      [(Int n) (list (Instr 'movq (list (Imm n) d)))]
+      [(Bool #t) (list (Instr 'movq (list (Imm 1) d)))]
+      [(Bool #f) (list (Instr 'movq (list (Imm 0) d)))]
+      [(Var y) (list (Instr 'movq (list (Var y) d)))]
+      [(Prim '+ (list e1 e2))
+       (append (si-assign d e1)
+               (list (Instr 'addq (list (si-atm e2) d))))]
+      [(Prim '- (list e1))
+       (append (si-assign d e1)
+               (list (Instr 'negq (list d))))]
+      [(Prim '- (list e1 e2))
+       (append (si-assign d e1)
+               (list (Instr 'subq (list (si-atm e2) d))))]
+      [(Prim 'not (list e1))
+       (append (si-assign d e1)
+               (list (Instr 'xorq (list (Imm 1) d))))]
+      [(Prim op (list e1 e2))
+       #:when (memq op '(eq? < <= > >=))
+       (list (Instr 'cmpq (list (si-atm e2) (si-atm e1)))
+             (Instr 'set (list (cmp-op->cc op) (ByteReg 'al)))
+             (Instr 'movzbq (list (ByteReg 'al) d)))]
+      [else
+       (list (Instr 'movq (list (si-atm e) d)))]))
   
   (define (si-tail t)
     (match t
       [(Return e)
-       ;; Return the value by moving it to rax
-       (match e
-         [(Int n) (list (Instr 'movq (list (Imm n) (Reg 'rax))))]
-         [(Var x) (list (Instr 'movq (list (Var x) (Reg 'rax))))]
-         [(Prim '+ (list e1 e2))
-          ;; For addition: move e1 to rax, then add e2
-          (append (si-tail (Return e1))
-                  (list (Instr 'addq (list (si-atm e2) (Reg 'rax)))))]
-         [(Prim '- (list e1))
-          ;; For unary negation: move e1 to rax, then negate
-          (append (si-tail (Return e1))
-                  (list (Instr 'negq (list (Reg 'rax)))))]
-         [(Prim '- (list e1 e2))
-          ;; For subtraction: move e1 to rax, then subtract e2
-          (append (si-tail (Return e1))
-                  (list (Instr 'subq (list (si-atm e2) (Reg 'rax)))))]
-         [else (list (Instr 'movq (list (si-atm e) (Reg 'rax))))])]
+       (si-assign (Reg 'rax) e)]
       [(Seq (Assign (Var x) e) t)
-       ;; Assignment followed by more code
-       (match e
-         [(Int n)
-          ;; Direct assignment of constant
-          (cons (Instr 'movq (list (Imm n) (Var x)))
-                (si-tail t))]
-         [(Var y)
-          ;; Assignment of variable to variable
-          (cons (Instr 'movq (list (Var y) (Var x)))
-                (si-tail t))]
-         [(Prim '+ (list e1 e2))
-          ;; Addition: move e1 to x, then add e2
-          (append (match e1
-                    [(Int n) (list (Instr 'movq (list (Imm n) (Var x))))]
-                    [(Var y) (list (Instr 'movq (list (Var y) (Var x))))])
-                  (list (Instr 'addq (list (si-atm e2) (Var x))))
-                  (si-tail t))]
-         [(Prim '- (list e1))
-          ;; Unary negation: move e1 to x, then negate
-          (append (match e1
-                    [(Int n) (list (Instr 'movq (list (Imm n) (Var x))))]
-                    [(Var y) (list (Instr 'movq (list (Var y) (Var x))))])
-                  (list (Instr 'negq (list (Var x))))
-                  (si-tail t))]
-         [(Prim '- (list e1 e2))
-          ;; Subtraction: move e1 to x, then subtract e2
-          (append (match e1
-                    [(Int n) (list (Instr 'movq (list (Imm n) (Var x))))]
-                    [(Var y) (list (Instr 'movq (list (Var y) (Var x))))])
-                  (list (Instr 'subq (list (si-atm e2) (Var x))))
-                  (si-tail t))]
-         [else
-          ;; Other expressions (atoms)
-          (cons (Instr 'movq (list (si-atm e) (Var x)))
-                (si-tail t))])]
+       (append (si-assign (Var x) e)
+               (si-tail t))]
+      [(Goto l)
+       (list (Jmp l))]
+      [(IfStmt (Prim op (list e1 e2)) (Goto thn-label) (Goto els-label))
+       #:when (memq op '(eq? < <= > >=))
+       (list (Instr 'cmpq (list (si-atm e2) (si-atm e1)))
+             (JmpIf (cmp-op->cc op) thn-label)
+             (Jmp els-label))]
       [else (error 'select-instructions "unexpected tail ~a" t)]))
   
   (match p
     [(CProgram info blocks)
-     ;; Process the start block
-     (define start-tail (dict-ref blocks 'start))
-     (define start-instrs (si-tail start-tail))
-     (define new-blocks `((start . ,(Block '() start-instrs))))
+     ;; Process all blocks
+     (define new-blocks
+       (for/list ([(label tail) (in-dict blocks)])
+         (cons label (Block '() (si-tail tail)))))
      (X86Program info new-blocks)]))
 
 
