@@ -41,7 +41,11 @@
   `(("shrink" ,shrink ,interp-Lif ,type-check-Lif)
     ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)
     ("explicate_control" ,explicate-control ,interp-Cif ,type-check-Cif)
-    ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)))
+    ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
+    ("uncover_live" ,uncover_live ,interp-pseudo-x86-1)
+    ("build_interference" ,build_interference ,interp-pseudo-x86-1)
+    ("allocate_registers" ,allocate_registers ,interp-pseudo-x86-1)
+    ("patch_instructions" ,patch-instructions ,interp-x86-1)))
 (interp-tests "explicate" #f cif-passes interp-Lif "explicate_test" (tests-for "explicate"))
 
 (interp-tests "var" #f compiler-passes interp_Lvar "var_test" (tests-for "var"))

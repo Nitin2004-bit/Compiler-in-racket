@@ -378,7 +378,7 @@
   ;; Process instructions in reverse order
   (define (helper instrs-rev live-after acc)
     (match instrs-rev
-      ['() acc]
+      ['() (values acc live-after)]
       [(cons instr rest)
        ;; Current instruction's live-after is the previous live-after
        (define curr-live-after live-after)
@@ -390,25 +390,69 @@
        (helper rest live-before (cons curr-live-after acc))]))
   (helper (reverse instrs) initial-live-after '()))
 
-;; Process a block to compute live-after sets
-(define (uncover-live-block block)
-  (match block
-    [(Block info instrs)
-     ;; For now, assume initial live-after is empty for the end of block
-     ;; (This works for blocks that end with retq)
-     (define live-after-sets (uncover-live-instrs instrs (set)))
-     ;; Store live-after sets in the block's info
-     (define new-info (dict-set info 'lives live-after-sets))
-     (Block new-info instrs)]))
+;; Compute successor labels from the block's terminating jump pattern
+(define (block-successors instrs)
+  (define rev (reverse instrs))
+  (match rev
+    [(cons (Jmp els-label) (cons (JmpIf _ thn-label) _))
+     (set thn-label els-label)]
+    [(cons (Jmp label) _) (set label)]
+    [(cons (JmpIf _ label) _) (set label)]
+    [else (set)]))
+
+;; Build a map label -> live-in set using fixed-point dataflow
+(define (compute-live-in-map blocks)
+  (define labels (for/list ([(label _) (in-dict blocks)]) label))
+  (define succ-map
+    (for/hash ([(label block) (in-dict blocks)])
+      (match block
+        [(Block _ instrs)
+         (values label (block-successors instrs))])))
+
+  (define live-in-map
+    (for/hash ([label labels])
+      (values label (set))))
+
+  (define changed #t)
+  (let loop ()
+    (when changed
+      (set! changed #f)
+      (for ([label labels])
+        (define succs (hash-ref succ-map label (set)))
+        (define live-out
+          (for/fold ([acc (set)]) ([s (in-set succs)])
+            (set-union acc (hash-ref live-in-map s (set)))))
+        (define block (dict-ref blocks label))
+        (match block
+          [(Block _ instrs)
+           (define-values (_lives live-in)
+             (uncover-live-instrs instrs live-out))
+           (unless (equal? live-in (hash-ref live-in-map label))
+             (set! live-in-map (hash-set live-in-map label live-in))
+             (set! changed #t))]))
+      (loop)))
+  (values live-in-map succ-map))
 
 ;; uncover_live : x86var -> x86var
 (define (uncover_live p)
   (match p
     [(X86Program info blocks)
-     ;; Process each block
+     (define-values (live-in-map succ-map)
+       (compute-live-in-map blocks))
+
+     ;; Attach per-instruction live-after sets to every block.
      (define new-blocks
        (for/list ([(label block) (in-dict blocks)])
-         (cons label (uncover-live-block block))))
+         (match block
+           [(Block block-info instrs)
+            (define succs (hash-ref succ-map label (set)))
+            (define live-out
+              (for/fold ([acc (set)]) ([s (in-set succs)])
+                (set-union acc (hash-ref live-in-map s (set)))))
+            (define-values (live-after-sets _live-in)
+              (uncover-live-instrs instrs live-out))
+            (define new-info (dict-set block-info 'lives live-after-sets))
+            (cons label (Block new-info instrs))])))
      (X86Program info new-blocks)]))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -453,11 +497,30 @@
     [(X86Program info blocks)
      ;; Create an undirected graph
      (define graph (undirected-graph '()))
+
+     (define (add-location-vertex! loc)
+       (match loc
+         [(Var _) (add-vertex! graph loc)]
+         [(Reg _) (add-vertex! graph loc)]
+         [else (void)]))
      
      ;; Add all variables as vertices first
      (define locals-types (dict-ref info 'locals-types '()))
      (for ([var-type locals-types])
        (add-vertex! graph (Var (car var-type))))
+
+     ;; Include machine registers as vertices (needed for precolored nodes).
+     (for ([r (in-set registers)])
+       (add-vertex! graph (Reg r)))
+
+     ;; Include all currently-known live locations as vertices.
+     (for ([(label block) (in-dict blocks)])
+       (match block
+         [(Block block-info _)
+          (define live-after-sets (dict-ref block-info 'lives '()))
+          (for ([live-after live-after-sets])
+            (for ([loc live-after])
+              (add-location-vertex! loc)))]))
      
      ;; Process each block to add interference edges
      (for ([(label block) (in-dict blocks)])
@@ -717,6 +780,24 @@
          [(and (is-mem-ref? s) (is-mem-ref? d))
           (list (Instr 'movq (list s (Reg 'rax)))
                 (Instr 'imulq (list (Reg 'rax) d)))]
+         [else (list instr)])]
+      [(Instr 'cmpq (list s d))
+       (cond
+         ;; cmpq requires destination to be non-immediate
+         [(Imm? d)
+          (list (Instr 'movq (list d (Reg 'rax)))
+            (Instr 'cmpq (list s (Reg 'rax))))]
+         ;; cmpq cannot use two memory operands
+         [(and (is-mem-ref? s) (is-mem-ref? d))
+          (list (Instr 'movq (list s (Reg 'rax)))
+            (Instr 'cmpq (list (Reg 'rax) d)))]
+         [else (list instr)])]
+      [(Instr 'movzbq (list s d))
+       (cond
+         ;; movzbq writes into a register; if destination is memory, go via rax.
+         [(is-mem-ref? d)
+          (list (Instr 'movzbq (list s (Reg 'rax)))
+            (Instr 'movq (list (Reg 'rax) d)))]
          [else (list instr)])]
       ;; For other instructions (negq, etc.), no patching needed
       [else (list instr)]))
