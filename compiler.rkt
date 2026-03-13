@@ -55,7 +55,7 @@
     [(Program info e) (Program info (pe-exp e))]))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; shrink : LIf -> LIf
+;; shrink : Lwhile -> Lwhile
 ;; Removes 'and' and 'or' by translating them to 'if' expressions.
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -64,8 +64,17 @@
     [(Var x) (Var x)]
     [(Int n) (Int n)]
     [(Bool b) (Bool b)]
+    [(Void) (Void)]
+    [(GetBang x) (GetBang x)]
     [(Let x rhs body)
      (Let x (shrink-exp rhs) (shrink-exp body))]
+    [(SetBang x rhs)
+     (SetBang x (shrink-exp rhs))]
+    [(Begin es body)
+     (Begin (for/list ([e es]) (shrink-exp e))
+            (shrink-exp body))]
+    [(WhileLoop cnd body)
+     (WhileLoop (shrink-exp cnd) (shrink-exp body))]
     [(If cnd thn els)
      (If (shrink-exp cnd) (shrink-exp thn) (shrink-exp els))]
     [(Prim 'and (list e1 e2))
@@ -88,8 +97,11 @@
     (match e
       [(Var x)
        (Var (dict-ref env x (lambda () (error 'uniquify-exp "unbound variable ~a" x))))]
+      [(GetBang x)
+       (GetBang (dict-ref env x (lambda () (error 'uniquify-exp "unbound variable ~a" x))))]
       [(Int n) (Int n)]
       [(Bool b) (Bool b)]
+      [(Void) (Void)]
       [(If cnd thn els)
        (If ((uniquify-exp env) cnd)
            ((uniquify-exp env) thn)
@@ -100,6 +112,15 @@
               [env^ (cons (cons x x^) env)]
               [body^ ((uniquify-exp env^) body)])
          (Let x^ rhs body^))]
+            [(SetBang x rhs)
+             (SetBang (dict-ref env x (lambda () (error 'uniquify-exp "unbound variable ~a" x)))
+                ((uniquify-exp env) rhs))]
+            [(Begin es body)
+             (Begin (for/list ([e es]) ((uniquify-exp env) e))
+                ((uniquify-exp env) body))]
+            [(WhileLoop cnd body)
+             (WhileLoop ((uniquify-exp env) cnd)
+                  ((uniquify-exp env) body))]
       [(Prim op es)
        (Prim op (for/list ([e es]) ((uniquify-exp env) e)))])))
 
@@ -108,7 +129,70 @@
   (match p
     [(Program info e) (Program info ((uniquify-exp '()) e))]))
 
-;; remove-complex-opera* : Lvar -> Lvar^mon
+;; uncover-get! : Lwhile -> Lwhile
+;; Replace uses of mutable variables with (GetBang x).
+(define (uncover-get! p)
+  (define (collect-set!-exp e)
+    (match e
+      [(Var _) (set)]
+      [(Int _) (set)]
+      [(Bool _) (set)]
+      [(Void) (set)]
+      [(GetBang _) (set)]
+      [(Let _ rhs body)
+       (set-union (collect-set!-exp rhs)
+                  (collect-set!-exp body))]
+      [(SetBang x rhs)
+       (set-add (collect-set!-exp rhs) x)]
+      [(Begin es body)
+       (for/fold ([acc (collect-set!-exp body)]) ([e es])
+         (set-union acc (collect-set!-exp e)))]
+      [(WhileLoop cnd body)
+       (set-union (collect-set!-exp cnd)
+                  (collect-set!-exp body))]
+      [(If cnd thn els)
+       (set-union (collect-set!-exp cnd)
+                  (collect-set!-exp thn)
+                  (collect-set!-exp els))]
+      [(Prim _ es)
+       (for/fold ([acc (set)]) ([e es])
+         (set-union acc (collect-set!-exp e)))]))
+
+  (define (uncover-get!-exp mutable-vars e)
+    (match e
+      [(Var x)
+       (if (set-member? mutable-vars x)
+           (GetBang x)
+           (Var x))]
+      [(Int n) (Int n)]
+      [(Bool b) (Bool b)]
+      [(Void) (Void)]
+      [(GetBang x) (GetBang x)]
+      [(Let x rhs body)
+       (Let x
+            (uncover-get!-exp mutable-vars rhs)
+            (uncover-get!-exp mutable-vars body))]
+      [(SetBang x rhs)
+       (SetBang x (uncover-get!-exp mutable-vars rhs))]
+      [(Begin es body)
+       (Begin (for/list ([e es]) (uncover-get!-exp mutable-vars e))
+              (uncover-get!-exp mutable-vars body))]
+      [(WhileLoop cnd body)
+       (WhileLoop (uncover-get!-exp mutable-vars cnd)
+                  (uncover-get!-exp mutable-vars body))]
+      [(If cnd thn els)
+       (If (uncover-get!-exp mutable-vars cnd)
+           (uncover-get!-exp mutable-vars thn)
+           (uncover-get!-exp mutable-vars els))]
+      [(Prim op es)
+       (Prim op (for/list ([e es]) (uncover-get!-exp mutable-vars e)))]))
+
+  (match p
+    [(Program info e)
+     (define mutable-vars (collect-set!-exp e))
+     (Program info (uncover-get!-exp mutable-vars e))]))
+
+;; remove-complex-opera* : Lwhile -> LmonWhile
 (define (remove-complex-opera* p)
   ;; Ensure primitive operands are atomic by introducing let-bound temps.
   (define (insert-lets bindings body)
@@ -121,9 +205,21 @@
   (define (rco-exp e)
     (match e
       [(Int n) (Int n)]
+      [(Bool b) (Bool b)]
+      [(Void) (Void)]
       [(Var x) (Var x)]
+      [(GetBang x) (GetBang x)]
       [(Let x rhs body)
        (Let x (rco-exp rhs) (rco-exp body))]
+      [(SetBang x rhs)
+       (SetBang x (rco-exp rhs))]
+      [(Begin es body)
+       (Begin (for/list ([e es]) (rco-exp e))
+              (rco-exp body))]
+      [(WhileLoop cnd body)
+       (WhileLoop (rco-exp cnd) (rco-exp body))]
+      [(If cnd thn els)
+       (If (rco-exp cnd) (rco-exp thn) (rco-exp els))]
       [(Prim op es)
        (define-values (as bindings)
          (for/fold ([args '()] [bs '()]) ([e es])
@@ -134,6 +230,8 @@
   (define (rco-atom e)
     (match e
       [(Int n) (values (Int n) '())]
+      [(Bool b) (values (Bool b) '())]
+      [(Void) (values (Void) '())]
       [(Var x) (values (Var x) '())]
       [else
        (define tmp (gensym 'tmp))
@@ -143,7 +241,7 @@
   (match p
     [(Program info e) (Program info (rco-exp e))]))
 
-;; explicate-control : LIf -> Cif
+;; explicate-control : Lwhile -> Cwhile
 (define (explicate-control p)
   ;; Convert expressions into explicit control-flow tails and labeled blocks.
   (define blocks (make-hash))
@@ -160,10 +258,19 @@
     (match e
       [(Int n) (Return (Int n))]
       [(Bool b) (Return (Bool b))]
+      [(Void) (Return (Void))]
       [(Var x) (Return (Var x))]
+      [(GetBang x) (Return (Var x))]
       [(Prim op es) (Return (Prim op es))]
       [(Let x rhs body)
        (explicate-assign rhs x (explicate-tail body))]
+      [(SetBang x rhs)
+       (explicate-assign rhs x (Return (Void)))]
+      [(Begin es body)
+       (for/fold ([tail (explicate-tail body)]) ([e (in-list (reverse es))])
+         (explicate-effect e tail))]
+      [(WhileLoop cnd body)
+       (explicate-effect e (Return (Void)))]
       [(If cnd thn els)
        (explicate-pred cnd (explicate-tail thn) (explicate-tail els))]))
 
@@ -171,14 +278,55 @@
     (match rhs
       [(Int n) (Seq (Assign (Var x) (Int n)) cont)]
       [(Bool b) (Seq (Assign (Var x) (Bool b)) cont)]
+      [(Void) (Seq (Assign (Var x) (Void)) cont)]
       [(Var y) (Seq (Assign (Var x) (Var y)) cont)]
+      [(GetBang y) (Seq (Assign (Var x) (Var y)) cont)]
       [(Prim op es) (Seq (Assign (Var x) (Prim op es)) cont)]
       [(Let y rhs^ body)
        (explicate-assign rhs^ y (explicate-assign body x cont))]
+      [(SetBang y rhs^)
+       (explicate-assign rhs^ y
+                        (Seq (Assign (Var x) (Void)) cont))]
+      [(Begin es body)
+       (for/fold ([tail (explicate-assign body x cont)])
+                 ([e (in-list (reverse es))])
+         (explicate-effect e tail))]
+      [(WhileLoop cnd body)
+       (explicate-effect rhs
+                        (Seq (Assign (Var x) (Void)) cont))]
       [(If cnd thn els)
        (explicate-pred cnd
                       (explicate-assign thn x cont)
                       (explicate-assign els x cont))]))
+
+  (define (explicate-effect e cont)
+    (match e
+      ;; Pure expressions can be dropped in effect position.
+      [(Int _) cont]
+      [(Bool _) cont]
+      [(Var _) cont]
+      [(GetBang _) cont]
+      [(Void) cont]
+      [(Prim 'read '()) (Seq (Prim 'read '()) cont)]
+      [(Prim _ _) cont]
+      [(Let x rhs body)
+       (explicate-assign rhs x (explicate-effect body cont))]
+      [(SetBang x rhs)
+       (explicate-assign rhs x cont)]
+      [(Begin es body)
+       (for/fold ([tail (explicate-effect body cont)])
+                 ([e (in-list (reverse es))])
+         (explicate-effect e tail))]
+      [(If cnd thn els)
+       (explicate-pred cnd
+                      (explicate-effect thn cont)
+                      (explicate-effect els cont))]
+      [(WhileLoop cnd body)
+       (define loop (gensym 'loop))
+       (define body-tail (explicate-effect body (Goto loop)))
+       (define loop-tail (explicate-pred cnd body-tail cont))
+       (hash-set! blocks loop loop-tail)
+       (Goto loop)]))
 
   (define (explicate-pred cnd thn-tail els-tail)
     (match cnd
@@ -188,6 +336,14 @@
        (IfStmt (Prim 'eq? (list (Var x) (Bool #t)))
                (mk-block thn-tail)
                (mk-block els-tail))]
+      [(GetBang x)
+       (IfStmt (Prim 'eq? (list (Var x) (Bool #t)))
+               (mk-block thn-tail)
+               (mk-block els-tail))]
+      [(Begin es body)
+       (for/fold ([tail (explicate-pred body thn-tail els-tail)])
+                 ([e (in-list (reverse es))])
+         (explicate-effect e tail))]
       [(Prim 'not (list e1))
        (explicate-pred e1 els-tail thn-tail)]
       [(Prim op es)
@@ -217,9 +373,9 @@
 
 
 
-; select-instructions : Cif -> x86var
+; select-instructions : Cwhile -> x86var
 (define (select-instructions p)
-  ;; Convert Cif (with explicit control flow) to pseudo-x86 with variables.
+  ;; Convert Cwhile (with explicit control flow) to pseudo-x86 with variables.
   ;; This pass translates operations to x86 instructions.
   
   (define (si-atm a)
@@ -228,6 +384,7 @@
       [(Int n) (Imm n)]
       [(Bool #t) (Imm 1)]
       [(Bool #f) (Imm 0)]
+      [(Void) (Imm 0)]
       [(Var x) (Var x)]
       [else (error 'select-instructions "unexpected atom ~a" a)]))
 
@@ -245,6 +402,7 @@
       [(Int n) (list (Instr 'movq (list (Imm n) d)))]
       [(Bool #t) (list (Instr 'movq (list (Imm 1) d)))]
       [(Bool #f) (list (Instr 'movq (list (Imm 0) d)))]
+      [(Void) (list (Instr 'movq (list (Imm 0) d)))]
       [(Var y) (list (Instr 'movq (list (Var y) d)))]
       [(Prim '+ (list e1 e2))
        (append (si-assign d e1)
@@ -270,6 +428,9 @@
     (match t
       [(Return e)
        (si-assign (Reg 'rax) e)]
+      [(Seq (Prim 'read '()) t)
+       (append (list (Callq 'read_int 0))
+               (si-tail t))]
       [(Seq (Assign (Var x) e) t)
        (append (si-assign (Var x) e)
                (si-tail t))]
