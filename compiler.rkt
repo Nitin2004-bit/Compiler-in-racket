@@ -2,6 +2,7 @@
 (require racket/set racket/stream)
 (require racket/fixnum)
 (require graph)
+(require "multigraph.rkt")
 (require "interp-Lint.rkt")
 (require "interp-Lvar.rkt")
 (require "interp-Cvar.rkt")
@@ -561,37 +562,71 @@
     [(cons (JmpIf _ label) _) (set label)]
     [else (set)]))
 
+;; Generic worklist algorithm for dataflow analysis.
+;; G is a directed graph, transfer maps (node,input) -> output,
+;; and bottom/join define the analysis lattice.
+(define (analyze_dataflow G transfer bottom join)
+  (define mapping (make-hash))
+  (for ([v (in-vertices G)])
+    (dict-set! mapping v bottom))
+
+  (define (enqueue-all wl vs)
+    (append wl (for/list ([v vs]) v)))
+
+  (define worklist
+    (for/list ([v (in-vertices G)]) v))
+  (define trans-G (transpose G))
+
+  (let loop ([wl worklist])
+    (cond
+      [(null? wl) mapping]
+      [else
+       (define node (car wl))
+       (define rest-wl (cdr wl))
+       (define input
+         (for/fold ([state bottom])
+                   ([pred (in-neighbors trans-G node)])
+           (join state (dict-ref mapping pred bottom))))
+       (define output (transfer node input))
+       (if (equal? output (dict-ref mapping node bottom))
+           (loop rest-wl)
+           (begin
+             (dict-set! mapping node output)
+             (loop (enqueue-all rest-wl (in-neighbors G node)))))])))
+
+(define (blocks->cfg blocks)
+  (define G (make-multigraph '()))
+  (for ([(label _) (in-dict blocks)])
+    (add-vertex! G label))
+  (for ([(label block) (in-dict blocks)])
+    (match block
+      [(Block _ instrs)
+       (for ([succ (in-set (block-successors instrs))])
+         (add-directed-edge! G label succ))]))
+  G)
+
 ;; Build a map label -> live-in set using fixed-point dataflow
 (define (compute-live-in-map blocks)
-  (define labels (for/list ([(label _) (in-dict blocks)]) label))
   (define succ-map
     (for/hash ([(label block) (in-dict blocks)])
       (match block
         [(Block _ instrs)
          (values label (block-successors instrs))])))
 
-  (define live-in-map
-    (for/hash ([label labels])
-      (values label (set))))
+  ;; Liveness is backward, so run forward analysis on transpose(CFG).
+  (define cfg (blocks->cfg blocks))
+  (define transposed-cfg (transpose cfg))
 
-  (define changed #t)
-  (let loop ()
-    (when changed
-      (set! changed #f)
-      (for ([label labels])
-        (define succs (hash-ref succ-map label (set)))
-        (define live-out
-          (for/fold ([acc (set)]) ([s (in-set succs)])
-            (set-union acc (hash-ref live-in-map s (set)))))
-        (define block (dict-ref blocks label))
-        (match block
-          [(Block _ instrs)
-           (define-values (_lives live-in)
-             (uncover-live-instrs instrs live-out))
-           (unless (equal? live-in (hash-ref live-in-map label))
-             (set! live-in-map (hash-set live-in-map label live-in))
-             (set! changed #t))]))
-      (loop)))
+  (define (transfer label live-after)
+    (match (dict-ref blocks label)
+      [(Block _ instrs)
+       (define-values (_lives live-before)
+         (uncover-live-instrs instrs live-after))
+       live-before]))
+
+  (define live-in-map
+    (analyze_dataflow transposed-cfg transfer (set) set-union))
+
   (values live-in-map succ-map))
 
 ;; uncover_live : x86var -> x86var
@@ -982,10 +1017,10 @@
 
 ;; prelude-and-conclusion : x86int -> x86int
 (define (prelude-and-conclusion p)
-  ;; Add the function prelude and conclusion to set up/tear down the stack frame.
-  ;; The interpreter handles stack allocation specially, so we just add the
-  ;; control flow structure (jump to conclusion, retq).
-  ;; We include both 'start' (for interpreter) and 'main' (for x86 output).
+  ;; Add top-level entry/conclusion blocks while preserving the existing CFG.
+  ;; The interpreter starts at 'start, while emitted x86 uses 'main.
+  ;; Any block that falls through (e.g., translated Return blocks) is
+  ;; redirected to 'conclusion to make control flow explicit.
   
   (match p
     [(X86Program info blocks)
@@ -999,26 +1034,39 @@
      
      ;; Stack space must be 16-byte aligned
      (define stack-space (* 8 (if (odd? num-locals) (+ num-locals 1) num-locals)))
-     
-     ;; Get the start block
-     (define start-block (dict-ref blocks 'start))
-     
-     ;; Add jump to conclusion at end of main block
-     (define main-block
-       (match start-block
-         [(Block block-info instrs)
-          (Block block-info (append instrs (list (Jmp 'conclusion))))]))
-     
-     ;; Create conclusion block with retq
+
+     ;; Blocks that do not end in an explicit control transfer should
+     ;; jump to conclusion.
+     (define (terminated? instrs)
+       (match (reverse instrs)
+         [(cons (or (Jmp _) (JmpIf _ _) (Retq)) _) #t]
+         [else #f]))
+
+     (define patched-blocks
+       (for/list ([(label block) (in-dict blocks)])
+         (match block
+           [(Block block-info instrs)
+            (define instrs^
+              (if (or (eq? label 'conclusion) (terminated? instrs))
+                  instrs
+                  (append instrs (list (Jmp 'conclusion)))))
+            (cons label (Block block-info instrs^))])))
+
+     ;; Add x86 entry block and canonical conclusion block.
+     (define main-block (Block '() (list (Jmp 'start))))
      (define conclusion-block (Block '() (list (Retq))))
-     
-     ;; Build new blocks with stack-space in info for later use
-     ;; Include both 'start' and 'main' - 'start' for interpreter, 'main' for x86 output
+
+     (define blocks-no-main
+       (filter (lambda (lb) (not (eq? (car lb) 'main))) patched-blocks))
+     (define blocks-no-conclusion
+       (filter (lambda (lb) (not (eq? (car lb) 'conclusion))) blocks-no-main))
+
+     ;; Build new blocks with stack-space in info for later use.
      (define new-info (dict-set info 'stack-space stack-space))
      (define new-blocks
-       (list (cons 'start main-block)   ; interpreter entry point
-             (cons 'main main-block)     ; x86 entry point
-             (cons 'conclusion conclusion-block)))
+       (append (list (cons 'main main-block))
+               blocks-no-conclusion
+               (list (cons 'conclusion conclusion-block))))
      
      (X86Program new-info new-blocks)]))
 
