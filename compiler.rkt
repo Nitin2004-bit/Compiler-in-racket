@@ -405,6 +405,9 @@
       [(Bool #f) (list (Instr 'movq (list (Imm 0) d)))]
       [(Void) (list (Instr 'movq (list (Imm 0) d)))]
       [(Var y) (list (Instr 'movq (list (Var y) d)))]
+      [(Prim 'read '())
+       (list (Callq 'read_int 0)
+             (Instr 'movq (list (Reg 'rax) d)))]
       [(Prim '+ (list e1 e2))
        (append (si-assign d e1)
                (list (Instr 'addq (list (si-atm e2) d))))]
@@ -1052,8 +1055,20 @@
                   (append instrs (list (Jmp 'conclusion)))))
             (cons label (Block block-info instrs^))])))
 
-     ;; Add x86 entry block and canonical conclusion block.
-     (define main-block (Block '() (list (Jmp 'start))))
+     ;; Native x86 entry sets up frame/stack, then calls start.
+     ;; Interpreter still begins at 'start and ignores this block.
+     (define main-block
+       (Block '()
+          (append
+           (list (Instr 'movq (list (Reg 'rsp) (Reg 'rbp))))
+           (if (> stack-space 0)
+             (list (Instr 'subq (list (Imm stack-space) (Reg 'rsp))))
+             '())
+           (list (Callq 'start 0))
+           (if (> stack-space 0)
+             (list (Instr 'addq (list (Imm stack-space) (Reg 'rsp))))
+             '())
+           (list (Retq)))))
      (define conclusion-block (Block '() (list (Retq))))
 
      (define blocks-no-main
