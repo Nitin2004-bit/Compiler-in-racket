@@ -1,0 +1,149 @@
+:root {
+  --bg: #f4efe4;
+  --ink: #16221f;
+  --muted: #4e5a56;
+  --accent: #0d6e67;
+  --accent-2: #d95f39;
+  --panel: #fff9f1;
+  --shadow: rgba(15, 36, 34, 0.14);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--ink);
+  background:
+    radial-gradient(circle at 10% 10%, rgba(217, 95, 57, 0.2), transparent 35%),
+    radial-gradient(circle at 90% 80%, rgba(13, 110, 103, 0.16), transparent 30%),
+    var(--bg);
+  font-family: "Space Grotesk", sans-serif;
+}
+
+.page {
+  width: min(1080px, 94vw);
+  margin: 0 auto;
+  padding: 72px 0 64px;
+}
+
+.hero {
+  background: var(--panel);
+  border: 2px solid rgba(22, 34, 31, 0.12);
+  border-radius: 28px;
+  padding: clamp(28px, 5vw, 64px);
+  box-shadow: 0 20px 50px var(--shadow);
+  animation: rise 560ms ease-out both;
+}
+
+.eyebrow {
+  margin: 0;
+  color: var(--accent);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 0.85rem;
+}
+
+h1 {
+  margin: 14px 0 10px;
+  font-size: clamp(2rem, 5vw, 3.8rem);
+  line-height: 1;
+}
+
+.subtitle {
+  margin: 0;
+  max-width: 60ch;
+  color: var(--muted);
+  font-size: clamp(1rem, 2.2vw, 1.15rem);
+}
+
+.actions {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 24px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  padding: 11px 18px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: transform 180ms ease, box-shadow 180ms ease, background 180ms ease;
+}
+
+.btn:hover {
+  transform: translateY(-2px);
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: #f2fffd;
+  box-shadow: 0 12px 24px rgba(13, 110, 103, 0.28);
+}
+
+.btn-secondary {
+  background: transparent;
+  color: var(--ink);
+  border: 1px solid rgba(22, 34, 31, 0.25);
+}
+
+.grid {
+  margin-top: 26px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.card {
+  background: rgba(255, 249, 241, 0.82);
+  border: 1px solid rgba(22, 34, 31, 0.12);
+  border-radius: 18px;
+  padding: 18px;
+  animation: rise 620ms ease-out both;
+}
+
+.card:nth-child(2) {
+  animation-delay: 80ms;
+}
+
+.card:nth-child(3) {
+  animation-delay: 140ms;
+}
+
+.card h2 {
+  margin: 0 0 8px;
+  font-size: 1.1rem;
+}
+
+.card p {
+  margin: 0;
+  color: var(--muted);
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 860px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+
+  .page {
+    padding-top: 36px;
+  }
+}
