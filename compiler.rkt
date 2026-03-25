@@ -168,81 +168,58 @@
 
 ; select-instructions : Cvar -> x86var
 (define (select-instructions p)
-  ;; Convert Cvar (with explicit control flow) to pseudo-x86 with variables.
-  ;; This pass translates operations to x86 instructions.
-  
-  (define (si-atm a)
-    ;; Convert atoms to x86 operands
+  (define (atom->arg a)
     (match a
       [(Int n) (Imm n)]
       [(Var x) (Var x)]
-      [else (error 'select-instructions "unexpected atom ~a" a)]))
-  
-  (define (si-tail t)
-    (match t
+      [(Reg r) (Reg r)]
+      [_ a]))
+
+  (define (emit stmt)
+    (match stmt
+      [(Seq s t) (append (emit s) (emit t))]
+
+      [(Assign dst (Int n))
+       (list (Instr 'movq (list (Imm n) dst)))]
+
+      [(Assign dst (Var x))
+       (list (Instr 'movq (list (Var x) dst)))]
+
+      [(Assign dst (Reg r))
+       (list (Instr 'movq (list (Reg r) dst)))]
+
+      [(Assign dst (Prim 'read '()))
+       (list (Callq 'read_int 0)
+             (Instr 'movq (list (Reg 'rax) dst)))]
+
+      [(Assign dst (Prim '+ (list a b)))
+       (let ([x (atom->arg a)] [y (atom->arg b)])
+         (cond [(equal? dst x) (list (Instr 'addq (list y dst)))]
+               [(equal? dst y) (list (Instr 'addq (list x dst)))]
+               [else (list (Instr 'movq (list x dst))
+                           (Instr 'addq (list y dst)))]))]
+
+      [(Assign dst (Prim '- (list a b)))
+       (let ([x (atom->arg a)] [y (atom->arg b)])
+         (if (equal? dst x)
+             (list (Instr 'subq (list y dst)))
+             (list (Instr 'movq (list x dst))
+                   (Instr 'subq (list y dst)))))]
+
+      [(Assign dst (Prim '- (list a)))
+       (list (Instr 'movq (list (atom->arg a) dst))
+             (Instr 'negq (list dst)))]
+
       [(Return e)
-       ;; Return the value by moving it to rax
-       (match e
-         [(Int n) (list (Instr 'movq (list (Imm n) (Reg 'rax))))]
-         [(Var x) (list (Instr 'movq (list (Var x) (Reg 'rax))))]
-         [(Prim '+ (list e1 e2))
-          ;; For addition: move e1 to rax, then add e2
-          (append (si-tail (Return e1))
-                  (list (Instr 'addq (list (si-atm e2) (Reg 'rax)))))]
-         [(Prim '- (list e1))
-          ;; For unary negation: move e1 to rax, then negate
-          (append (si-tail (Return e1))
-                  (list (Instr 'negq (list (Reg 'rax)))))]
-         [(Prim '- (list e1 e2))
-          ;; For subtraction: move e1 to rax, then subtract e2
-          (append (si-tail (Return e1))
-                  (list (Instr 'subq (list (si-atm e2) (Reg 'rax)))))]
-         [else (list (Instr 'movq (list (si-atm e) (Reg 'rax))))])]
-      [(Seq (Assign (Var x) e) t)
-       ;; Assignment followed by more code
-       (match e
-         [(Int n)
-          ;; Direct assignment of constant
-          (cons (Instr 'movq (list (Imm n) (Var x)))
-                (si-tail t))]
-         [(Var y)
-          ;; Assignment of variable to variable
-          (cons (Instr 'movq (list (Var y) (Var x)))
-                (si-tail t))]
-         [(Prim '+ (list e1 e2))
-          ;; Addition: move e1 to x, then add e2
-          (append (match e1
-                    [(Int n) (list (Instr 'movq (list (Imm n) (Var x))))]
-                    [(Var y) (list (Instr 'movq (list (Var y) (Var x))))])
-                  (list (Instr 'addq (list (si-atm e2) (Var x))))
-                  (si-tail t))]
-         [(Prim '- (list e1))
-          ;; Unary negation: move e1 to x, then negate
-          (append (match e1
-                    [(Int n) (list (Instr 'movq (list (Imm n) (Var x))))]
-                    [(Var y) (list (Instr 'movq (list (Var y) (Var x))))])
-                  (list (Instr 'negq (list (Var x))))
-                  (si-tail t))]
-         [(Prim '- (list e1 e2))
-          ;; Subtraction: move e1 to x, then subtract e2
-          (append (match e1
-                    [(Int n) (list (Instr 'movq (list (Imm n) (Var x))))]
-                    [(Var y) (list (Instr 'movq (list (Var y) (Var x))))])
-                  (list (Instr 'subq (list (si-atm e2) (Var x))))
-                  (si-tail t))]
-         [else
-          ;; Other expressions (atoms)
-          (cons (Instr 'movq (list (si-atm e) (Var x)))
-                (si-tail t))])]
-      [else (error 'select-instructions "unexpected tail ~a" t)]))
-  
+       (append (emit (Assign (Reg 'rax) e))
+               (list (Jmp 'conclusion)))]))
+
   (match p
     [(CProgram info blocks)
-     ;; Process the start block
-     (define start-tail (dict-ref blocks 'start))
-     (define start-instrs (si-tail start-tail))
-     (define new-blocks `((start . ,(Block '() start-instrs))))
-     (X86Program info new-blocks)]))
+     (X86Program info
+       (for/list ([b blocks])
+         (cons (car b)
+               (Block '() (emit (cdr b))))))]))
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -613,6 +590,8 @@
     [(X86Program info blocks)
      ;; Extract locals from the info field
      (define locals-types (dict-ref info 'locals-types '()))
+     (define stack-size
+       (* 16 (quotient (+ (* 8 (length locals-types)) 15) 16)))
      
      ;; Assign stack locations to each variable
      ;; Each variable gets an 8-byte slot, starting at -8 from rbp
@@ -627,7 +606,7 @@
        (for/list ([(label block) (in-dict blocks)])
          (cons label (ah-block home-map block))))
      
-     (X86Program info new-blocks)]))
+     (X86Program (dict-set info 'stack-size stack-size) new-blocks)]))
 
 ;; patch-instructions : x86var -> x86int
 (define (patch-instructions p)
@@ -694,45 +673,23 @@
 
 ;; prelude-and-conclusion : x86int -> x86int
 (define (prelude-and-conclusion p)
-  ;; Add the function prelude and conclusion to set up/tear down the stack frame.
-  ;; The interpreter handles stack allocation specially, so we just add the
-  ;; control flow structure (jump to conclusion, retq).
-  ;; We include both 'start' (for interpreter) and 'main' (for x86 output).
-  
   (match p
     [(X86Program info blocks)
-     ;; Calculate stack space needed (8 bytes per spilled variable)
-     ;; If using register allocation, use num-spilled; otherwise use locals-types
-     (define num-spilled (dict-ref info 'num-spilled #f))
-     (define num-locals 
-       (if num-spilled 
-           num-spilled
-           (length (dict-ref info 'locals-types '()))))
-     
-     ;; Stack space must be 16-byte aligned
-     (define stack-space (* 8 (if (odd? num-locals) (+ num-locals 1) num-locals)))
-     
-     ;; Get the start block
-     (define start-block (dict-ref blocks 'start))
-     
-     ;; Add jump to conclusion at end of main block
-     (define main-block
-       (match start-block
-         [(Block block-info instrs)
-          (Block block-info (append instrs (list (Jmp 'conclusion))))]))
-     
-     ;; Create conclusion block with retq
-     (define conclusion-block (Block '() (list (Retq))))
-     
-     ;; Build new blocks with stack-space in info for later use
-     ;; Include both 'start' and 'main' - 'start' for interpreter, 'main' for x86 output
-     (define new-info (dict-set info 'stack-space stack-space))
-     (define new-blocks
-       (list (cons 'start main-block)   ; interpreter entry point
-             (cons 'main main-block)     ; x86 entry point
-             (cons 'conclusion conclusion-block)))
-     
-     (X86Program new-info new-blocks)]))
+     (let ([stack-size (dict-ref info 'stack-size)])
+       (define prelude
+         (list (Instr 'pushq (list (Reg 'rbp)))
+               (Instr 'movq (list (Reg 'rsp) (Reg 'rbp)))
+               (Instr 'subq (list (Imm stack-size) (Reg 'rsp)))
+               (Jmp 'start)))
+
+       (define conclusion
+         (list (Instr 'addq (list (Imm stack-size) (Reg 'rsp)))
+               (Instr 'popq (list (Reg 'rbp)))
+               (Retq)))
+
+       (X86Program info (append blocks
+                                `((main . ,(Block '() prelude))
+                                  (conclusion . ,(Block '() conclusion))))))]))
 
 ;; Define the compiler passes to be used by interp-tests and the grader
 ;; Note that your compiler file (the file that defines the passes)
@@ -744,9 +701,10 @@
     ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
     ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
     ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
-    ("uncover live" ,uncover_live ,interp-pseudo-x86-0)
-    ("build interference" ,build_interference ,interp-pseudo-x86-0)
-    ("allocate registers" ,allocate_registers ,interp-x86-0)
+    ;; ("uncover live" ,uncover_live ,interp-pseudo-x86-0)
+    ;; ("build interference" ,build_interference ,interp-pseudo-x86-0)
+    ;; ("allocate registers" ,allocate_registers ,interp-x86-0)
+    ("assign homes" ,assign-homes ,interp-x86-0)
     ("patch instructions" ,patch-instructions ,interp-x86-0)
     ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
      ))
